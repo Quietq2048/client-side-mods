@@ -3,24 +3,36 @@ local BUILD_RANGE = 4.0
 local DIG_RANGE = 7.0 -- Adjusted to 7 meters for the auto-digger search radius
 local PLACEMENT_OFFSET = 0.01
 
+-- Persistent Storage setup (must be called at mod load time)
+local storage = minetest.get_mod_storage()
+
+-- Helper functions to load/save target block data
+local target_blocks = {}
+
+local function save_targets()
+    storage:set_string("target_blocks", minetest.serialize(target_blocks))
+end
+
+local function load_targets()
+    local raw_data = storage:get_string("target_blocks")
+    if raw_data and raw_data ~= "" then
+        local loaded = minetest.deserialize(raw_data)
+        if type(loaded) == "table" then
+            target_blocks = loaded
+        end
+    end
+end
+
+-- Load targets on startup
+load_targets()
+
 -- Toggle variables to turn the features on/off
 local auto_bridge_enabled = false
 local auto_digger_enabled = false
 
--- Reverse buildbot state
-local target_blocks = {} -- Stores a list of all block types you have manually dug
-
 -- Helper function to calculate distance
 local function get_distance(pos1, pos2)
     return math.sqrt((pos1.x - pos2.x)^2 + (pos1.y - pos2.y)^2 + (pos1.z - pos2.z)^2)
-end
-
--- List of ignorable non-solid blocks
-local function is_diggable(node_name)
-    if node_name == "air" or node_name == "ignore" or node_name == "" then
-        return false
-    end
-    return true
 end
 
 -- ==========================================
@@ -69,31 +81,10 @@ end
 minetest.register_globalstep(auto_build_step)
 
 -- ==========================================
--- AUTO-DIGGER FEATURE (MULTI-BLOCK REVERSE BUILDBOT)
+-- AUTO-DIGGER FEATURE
 -- ==========================================
 
--- 1. Adds any manually dug block type to the target list
-minetest.register_on_punchnode(function(pos, node)
-    if not auto_digger_enabled then return end
-
-    local player = minetest.localplayer
-    if not player then return end
-
-    local p_pos = player:get_pos()
-    if get_distance(p_pos, pos) > DIG_RANGE then return end
-
-    local current_node = minetest.get_node_or_nil(pos)
-    if current_node and is_diggable(current_node.name) then
-        -- Add to our list if it isn't already being tracked
-        if not target_blocks[current_node.name] then
-            target_blocks[current_node.name] = true
-            minetest.display_chat_message("[CSM] Added target: " .. current_node.name)
-        end
-        minetest.dig_node(pos) -- Break the initial block
-    end
-end)
-
--- 2. Scans and automatically digs any matching blocks from your list while in range
+-- Scans and automatically digs any matching blocks from your target list while in range
 local function auto_dig_step()
     if not auto_digger_enabled or next(target_blocks) == nil then return end
 
@@ -118,7 +109,7 @@ local function auto_dig_step()
                 if get_distance(p_pos, dig_pos) <= DIG_RANGE then
                     local current_node = minetest.get_node_or_nil(dig_pos)
                     
-                    -- Check if this block name exists in our tracked list table
+                    -- Check if this block name exists in our target list table
                     if current_node and target_blocks[current_node.name] then
                         minetest.dig_node(dig_pos)
                         return -- Dig one block per physics step to prevent server rubberbanding
@@ -151,26 +142,69 @@ minetest.register_chatcommand("bridge", {
 
 -- .digger Command
 minetest.register_chatcommand("digger", {
-    params = "[on|off]",
-    description = "Toggles autonomous multi-block digger mode within 7 meters",
+    params = "[add <node> | remove <node> | list | clear | on | off]",
+    description = "Manages and toggles the auto-digger CSM target nodes",
     func = function(param)
-        local lower_param = string.lower(param or "")
-        
-        if lower_param == "on" then
-            auto_digger_enabled = true
-            target_blocks = {} -- Clear old targets
-            minetest.display_chat_message("[CSM] Multi-Digger: ENABLED (Dig blocks manually to add them to your target list)")
-        elseif lower_param == "off" then
-            auto_digger_enabled = false
+        local args = {}
+        for word in string.gmatch(param or "", "%S+") do
+            table.insert(args, word)
+        end
+
+        local action = string.lower(args[1] or "")
+        local node_name = args[2]
+
+        if action == "add" then
+            if not node_name then
+                minetest.display_chat_message("[CSM] Usage: .digger add <nodename>")
+                return
+            end
+            target_blocks[node_name] = true
+            save_targets()
+            minetest.display_chat_message("[CSM] Added target: " .. node_name)
+
+        elseif action == "remove" or action == "del" then
+            if not node_name then
+                minetest.display_chat_message("[CSM] Usage: .digger remove <nodename>")
+                return
+            end
+            if target_blocks[node_name] then
+                target_blocks[node_name] = nil
+                save_targets()
+                minetest.display_chat_message("[CSM] Removed target: " .. node_name)
+            else
+                minetest.display_chat_message("[CSM] Target not found: " .. node_name)
+            end
+
+        elseif action == "list" then
+            local list = {}
+            for name in pairs(target_blocks) do
+                table.insert(list, name)
+            end
+            if #list == 0 then
+                minetest.display_chat_message("[CSM] Digger target list is empty.")
+            else
+                minetest.display_chat_message("[CSM] Target nodes: " .. table.concat(list, ", "))
+            end
+
+        elseif action == "clear" then
             target_blocks = {}
-            minetest.display_chat_message("[CSM] Multi-Digger: DISABLED")
+            save_targets()
+            minetest.display_chat_message("[CSM] Cleared all digger targets.")
+
+        elseif action == "on" then
+            auto_digger_enabled = true
+            minetest.display_chat_message("[CSM] Auto-Digger: ENABLED")
+
+        elseif action == "off" then
+            auto_digger_enabled = false
+            minetest.display_chat_message("[CSM] Auto-Digger: DISABLED")
+
         else
             auto_digger_enabled = not auto_digger_enabled
-            target_blocks = {}
             if auto_digger_enabled then
-                minetest.display_chat_message("[CSM] Multi-Digger: ENABLED (Dig blocks manually to add them to your target list)")
+                minetest.display_chat_message("[CSM] Auto-Digger: ENABLED")
             else
-                minetest.display_chat_message("[CSM] Multi-Digger: DISABLED")
+                minetest.display_chat_message("[CSM] Auto-Digger: DISABLED")
             end
         end
     end,
